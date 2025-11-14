@@ -1,0 +1,55 @@
+EACHrink – Estratégia de Threads para a DESCOMPACTAÇÃO
+
+Objetivo
+Descompactar em paralelo respeitando a ordem obrigatória: substituir do símbolo de MAIOR valor para o MENOR (último a ser criado na compressão → primeiro a ser desfeito).
+
+Visão geral
+1) Ler a tabela de associações par–símbolo do arquivo até o byte 0xFF.
+   • Representação sugerida: map[128..255] = {a,b} (símbolo → par).
+   • A tabela é somente leitura durante todo o processo (imutável).
+
+2) Iterar símbolos de S = Smax…Smin presentes na tabela (ex.: 0x80..0xFF ao contrário).
+   Para cada S:
+   2.1) Particionar o buffer atual em N fatias contíguas por índice de byte (mesmo tamanho, última pode ficar maior por arredondamento).
+   2.2) Fase A – CONTAGEM (paralelo, sem locks):
+        • Cada thread percorre sua fatia e conta quantas ocorrências de S existem.
+        • Resultado por thread: occ[i], bytes_in[i] (= tamanho da fatia).
+        • Nenhum lock é necessário (cada thread só lê e conta).
+   2.3) Redução e planejamento (serial, leve):
+        • total_occ = Σ occ[i]
+        • new_size = old_size + total_occ  // pois cada S (1 byte) vira 2 bytes (par)
+        • out_bytes[i] = bytes_in[i] + occ[i]
+        • Fazer prefix-sum exclusivo de out_bytes[i] para obter base_offset[i] no buffer de saída.
+        • Alocar out_buffer de tamanho new_size.
+   2.4) Fase B – EXPANSÃO/ESCRITA (paralelo, sem locks):
+        • Cada thread percorre novamente sua fatia de entrada e escreve no out_buffer a partir de base_offset[i]:
+          – Se byte == S → escrever (map[S].a, map[S].b)
+          – Caso contrário → copiar o byte original
+        • Sem locks: cada thread escreve em intervalo exclusivo [base_offset[i], base_offset[i] + out_bytes[i]).
+   2.5) Barreira → troca de buffers:
+        • Após todas terminarem, descartar o buffer antigo e usar out_buffer como buffer atual.
+        • Prosseguir para o próximo símbolo (S-1).
+
+3) Ao final do laço (após processar todos os símbolos), escrever o buffer atual no arquivo de saída.
+
+Notas de corretude e determinismo
+• A ordem “do maior símbolo para o menor” é global e serial (controlada pela thread main).
+• Dentro de cada símbolo, as fases A e B são plenamente paralelizáveis e determinísticas:
+  – Não há dependências entre threads (fatias e intervalos de saída disjuntos).
+  – Nenhuma estrutura compartilhada é modificada concorrente/aleatoriamente.
+• Não há “fronteira problemática” entre fatias: na descompactação procuramos um ÚNICO byte S (não pares), então uma ocorrência jamais fica “cortada” entre fatias.
+
+Sincronização mínima
+• 1 barreira por símbolo (entre Fase B e a troca de buffers).
+• Nenhum mutex é necessário se a redução (somas e prefix-sum) for feita pela main com os parciais já prontos.
+
+Complexidade e escalabilidade
+• Para cada símbolo S: duas varreduras lineares do texto (contagem + escrita).
+• Escala quase linear com N threads enquanto o tamanho do buffer for suficientemente grande.
+• Overhead por símbolo: alocação do out_buffer e prefix-sum (O(N_threads)) é desprezível frente ao custo O(n_bytes).
+
+Vantagens práticas
+• Simples de implementar e depurar.
+• Mantém a saída bit-a-bit idêntica à descompressão sequencial.
+• Evita regiões críticas pesadas (locks), usando apenas barreiras e um passo serial curto (redução/prefix-sum).
+
